@@ -56,7 +56,6 @@
 
 #define RTA_LABEL_Y_TOP     (RTA_BAR_Y + RTA_BAR_H + 3)   // 168 px (top row: Y=168-175).
 #define RTA_LABEL_Y_BOTTOM  (RTA_BAR_Y + RTA_BAR_H + 14)  // 179 px (bottom row: Y=179-186).
-#define RTA_LABEL_Y_EXTRA  (RTA_BAR_Y + RTA_BAR_H + 25)  // 190 px (extra row for labels wider than three characters).
 #define FONT_CHAR_WIDTH     8                             // Actual character width (8 px).
 
 // 8x8 bitmap font covering all printable ASCII characters (0x20 ' ' through 0x7E '~').
@@ -177,7 +176,7 @@ static const freq_label_t freq_labels[] = {
 { 5,  "2k"   },
 { 6,  "4k"   },
 { 7,  "8k"   },
-{ 8,  "12k5" },
+{ 8,  "12k"  },
 { 9,  "16k"  },
 { 10, "20k"  }
 };
@@ -1083,8 +1082,7 @@ const char *text = freq_labels[i].text;
     int16_t text_x = center_x - ((text_len * FONT_CHAR_WIDTH) / 2);
 
     bool is_bottom = (i % 2 != 0);
-    uint16_t text_y = text_len > 3 ? RTA_LABEL_Y_EXTRA :
-        (is_bottom ? RTA_LABEL_Y_BOTTOM : RTA_LABEL_Y_TOP);
+    uint16_t text_y = is_bottom ? RTA_LABEL_Y_BOTTOM : RTA_LABEL_Y_TOP;
 
     lcd_draw_string(text_x, text_y, text, COLOR_FREQ_TEXT, COLOR_BG, 1);
 }

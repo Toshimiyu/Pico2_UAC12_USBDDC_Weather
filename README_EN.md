@@ -788,6 +788,8 @@ Frequency Points (selected from ISO 266:1997 nominal frequencies):
 - 16kHz
 - 20kHz
 
+On the display, only the 12.5 kHz label is abbreviated as “12k”; its analysis center frequency remains 12.5 kHz.
+
 ### FFT Configuration
 
 - FFT_LEN = 2048
