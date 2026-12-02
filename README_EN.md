@@ -30,7 +30,7 @@ Before USB audio data is written to the ring buffer, its PCM sample width (16/24
 
 In diagnostic mode, the firmware also measures abrupt changes between adjacent input PCM samples and records threshold crossings as `PCM_CLICK_CANDIDATE`. This diagnostic does not change the audio data or playback gain. Normal high-frequency signals may also be reported, so a candidate does not confirm an audible click.
 
-Display features such as the 11-band FFT analyzer, real-time level meters, and buffer water-level monitor have been retained and improved.
+Display features such as the 11-point FFT analyzer, real-time level meters, and buffer water-level monitor have been retained and improved.
 
 **Build Verified**
 
@@ -38,6 +38,12 @@ Display features such as the 11-band FFT analyzer, real-time level meters, and b
 - Toolchain 15_2_Rel1
 
 ## Version History
+
+### v1.2 — FFT Display and PI Control Improvements
+
+- Changes the FFT display to 11 points selected from ISO 266:1997 nominal frequencies and precomputes A-weighting corrections at each nominal center frequency.
+- Applies sample-rate-scaled gains and anti-windup to PI control, and reseeds the buffer-level filter after the DMA queue is primed.
+- Carries the estimated clock offset between streams and handles the estimator state on USB reset or suspend.
 
 ### v1.1 — Dual CDC
 
@@ -78,7 +84,7 @@ USB mute and unmute apply an approximately 5 ms linear gain ramp to incoming PCM
 - Asynchronous feedback control using an Async Feedback Endpoint
 - Starts I²S playback and PI feedback control after a sample-rate-dependent prefill of approximately 6 ms
 - Real-time buffer water-level monitor
-- 11-band FFT display with A-weighting
+- 11-point FFT display with A-weighting
 - No oversampling (NOS)
 - No FIR filtering
 - I²S output without oversampling, FIR filtering, or sample-rate conversion
@@ -253,7 +259,7 @@ The playback screen displays the following real-time information.
 
 Displays stereo audio levels in real time.
 
-#### Independent L/R 11-Band FFT Display
+#### Independent L/R 11-Point FFT Display
 
 Displays left and right channel frequency spectra independently with A-weighting applied.
 FFT bars are updated one channel at a time, left channel first, followed by the right channel.
@@ -761,25 +767,25 @@ If dropouts occur:
 
 ## FFT Spectrum Display & Buffer Monitor
 
-### Real-Time 11-Band FFT Spectrum Analyzer
+### Real-Time 11-Point FFT Spectrum Analyzer
 
 Display Device:
 
 - Pico Display Pack 2.0
 
-Frequency Bands:
+Frequency Points (selected from ISO 266:1997 nominal frequencies):
 
-- 45Hz
-- 90Hz
+- 63Hz
 - 125Hz
-- 360Hz
-- 700Hz
-- 1.4kHz
-- 2.8kHz
-- 5.6kHz
-- 9.8kHz
-- 18kHz
-- 22kHz
+- 250Hz
+- 500Hz
+- 1kHz
+- 2kHz
+- 4kHz
+- 8kHz
+- 12.5kHz
+- 16kHz
+- 20kHz
 
 ### FFT Configuration
 

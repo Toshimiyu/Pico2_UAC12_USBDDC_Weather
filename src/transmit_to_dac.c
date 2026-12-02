@@ -14,9 +14,30 @@
 #include "hardware/regs/dma.h"
 #include "hardware/regs/pio.h"
 #include "i2s_pio_interface.h"
+#include <stdatomic.h>
 #if LOOP_MEASUREMENT
 #include "loop_measurement.h"
 #endif
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "DMA feedback seeding requires lock-free atomic integers");
+
+static atomic_uint feedback_seed_generation;
+static atomic_uint feedback_primed_generation;
+static uint32_t feedback_last_signaled_generation;
+
+uint32_t dma_tx_feedback_seed_arm(void)
+{
+    static uint32_t generation;
+    if (++generation == 0)
+        ++generation;
+    atomic_store_explicit(&feedback_seed_generation, generation, memory_order_release);
+    return generation;
+}
+
+bool dma_tx_feedback_seed_ready(uint32_t generation)
+{
+    return atomic_load_explicit(&feedback_primed_generation, memory_order_acquire) == generation;
+}
 
 static const PIO pio = pio0;
 static const uint sm = 0;
@@ -415,6 +436,9 @@ void __not_in_flash_func(dma_tx_start)(void)
         return;
     }
 
+    const uint32_t seed_generation =
+        atomic_load_explicit(&feedback_seed_generation, memory_order_acquire);
+    bool queued_streaming_pcm = false;
     while (dma_tx.using < SIZE_DMA_TX_BUF_STACK)
     {
         const usb_audio_state_t fetch_state = usb_audio_get_state();
@@ -432,6 +456,8 @@ void __not_in_flash_func(dma_tx_start)(void)
         uint32_t *tx = dma_tx.data[wp].tx_buf;
         if (ringbuf_read_array_spinlock((int32_t *)tx, (uint32_t)frames * 2u, &buffer_audio) < 0)
             break;
+        if (fetch_state == USB_AUDIO_STREAMING)
+            queued_streaming_pcm = true;
 
         dma_diag.fetch_count++;
         if (dma_diag.armed)
@@ -448,6 +474,13 @@ void __not_in_flash_func(dma_tx_start)(void)
         dma_tx.wp = (wp + 1u) % DEPTH_DMA_TX_BUFFER;
         dma_tx.using++;
         restore_interrupts(irq_state);
+    }
+
+    if (queued_streaming_pcm && dma_tx.using >= SIZE_DMA_TX_BUF_STACK &&
+        seed_generation != feedback_last_signaled_generation)
+    {
+        atomic_store_explicit(&feedback_primed_generation, seed_generation, memory_order_release);
+        feedback_last_signaled_generation = seed_generation;
     }
 
     dma_tx_chain_service(false);

@@ -16,17 +16,11 @@
 #define FFT_BINS (FFT_LEN / 2 + 1)
 #define LOW_FFT_LEN 8192
 #define LOW_BAND_COUNT 3
-#define LOW_GOERTZEL_BIN_MAX 16
 #define CAPTURE_BUFFERS 2
 #define DB_FLOOR (-80.0f)
 #define DB_LUT_MIN_EXP (-27)
 #define DB_LUT_EXP_COUNT (1 - DB_LUT_MIN_EXP)
 #define DB_LUT_MANTISSA_COUNT 256
-
-// Band level calculation method (applied when coefficients are computed at startup).
-//   1: Average the power of bins in each band (noise and music signals appear flat across frequency).
-//   0: Sum the power of bins in each band (sine and square-wave test signals display correctly regardless of band width).
-#define SPECTRUM_BAND_AVERAGE 0
 
 typedef enum { BUFFER_FREE, BUFFER_FILLING, BUFFER_READY, BUFFER_PROCESSING } buffer_state_t;
 static float capture[CAPTURE_BUFFERS][2][FFT_LEN];
@@ -46,36 +40,21 @@ static const uint32_t supported_rates[SUPPORTED_RATE_COUNT] = {
 44100u, 48000u, 88200u, 96000u, 176400u, 192000u
 };
 
-// At 176.4/192 kHz, a 1024-point FFT cannot resolve the first few bands.
-// Track the first three bands by summing their Goertzel-bin powers over a longer window.
-static float low_goertzel_coeff[LOW_GOERTZEL_BIN_MAX];
-static float low_goertzel_gain[LOW_GOERTZEL_BIN_MAX];
-static uint8_t low_goertzel_band[LOW_GOERTZEL_BIN_MAX];
-static float low_goertzel_q1[2][LOW_GOERTZEL_BIN_MAX];
-static float low_goertzel_q2[2][LOW_GOERTZEL_BIN_MAX];
+// Use a longer Goertzel window for the first three center frequencies at high sample rates.
+static float low_goertzel_coeff[LOW_BAND_COUNT];
+static float low_goertzel_gain[LOW_BAND_COUNT];
+static float low_goertzel_q1[2][LOW_BAND_COUNT];
+static float low_goertzel_q2[2][LOW_BAND_COUNT];
 static volatile uint8_t low_goertzel_levels[2][LOW_BAND_COUNT];
 static float low_goertzel_window[LOW_FFT_LEN];
 static uint16_t low_goertzel_pos;
 static uint16_t low_goertzel_window_len;
 static uint8_t low_goertzel_window_stride;
-static uint8_t low_goertzel_bin_count;
 static bool low_goertzel_enabled;
 
-// ---------------------------------------------------------------------------
-// Tables computed at startup (for each sample rate).
-//   bin_gain[r][bin] : FFT amplitude normalization x A-weighting (power) x (1 / bins in band when averaging)
-//   bin_band[r][bin] : Band index containing the bin (BAND_NONE if out of range).
-//   first_bin/last_bin: Range of bins to aggregate [first, last).
-//   fb_bin/fb_gain   : Fallback bin and coefficient for an empty band (not needed when fb_bin == 0).
-// At runtime, adding "|X|^2 x bin_gain" to each band is enough to obtain its power level.
-// ---------------------------------------------------------------------------
-#define BAND_NONE 0xFFu
-static float bin_gain[SUPPORTED_RATE_COUNT][FFT_BINS];
-static uint8_t bin_band[SUPPORTED_RATE_COUNT][FFT_BINS];
-static uint16_t first_bin[SUPPORTED_RATE_COUNT];
-static uint16_t last_bin[SUPPORTED_RATE_COUNT];
-static uint16_t fb_bin[SUPPORTED_RATE_COUNT][SPECTRUM_BAND_COUNT];
-static float fb_gain[SUPPORTED_RATE_COUNT][SPECTRUM_BAND_COUNT];
+// Center-frequency FFT bins and their precomputed A-weighted power coefficients.
+static uint16_t center_bin[SUPPORTED_RATE_COUNT][SPECTRUM_BAND_COUNT];
+static float center_gain[SUPPORTED_RATE_COUNT][SPECTRUM_BAND_COUNT];
 
 static uint8_t power_to_level_lut[DB_LUT_EXP_COUNT][DB_LUT_MANTISSA_COUNT];
 static float hann_sum;
@@ -86,22 +65,11 @@ static int8_t processing_index = -1;
 static uint8_t processing_rate; // rate tables latched at the start of a frame (left and right use the same)
 static uint8_t active_rate_index = 0;
 
-// Boundaries are the geometric means of adjacent centers, yielding 11 ISO 1/1-octave bands
-// centered at 63, 125, 250, 500, 1k, 2k, 4k, 8k, 12k, 16k, and 20k Hz.
-static const float band_edges[SPECTRUM_BAND_COUNT + 1] =
+// ISO 266:1997 nominal center frequencies selected for the 11 FFT display points.
+static const float center_frequencies[SPECTRUM_BAND_COUNT] =
 {
-45.0f,    // Band 0  ( 63Hz) lower bound.
-88.0f,    // Band 1  (125Hz) lower bound / Band 0 upper bound.
-177.0f,   // Band 2  (250Hz) lower bound / Band 1 upper bound.
-354.0f,   // Band 3  (500Hz) lower bound / Band 2 upper bound.
-707.0f,   // Band 4  (  1kHz) lower bound / Band 3 upper bound.
-1414.0f,  // Band 5  (  2kHz) lower bound / Band 4 upper bound.
-2828.0f,  // Band 6  (  4kHz) lower bound / Band 5 upper bound.
-5657.0f,  // Band 7  (  8kHz) lower bound / Band 6 upper bound.
-9800.0f,  // Band 8  ( 12kHz) lower bound / Band 7 upper bound.
-13900.0f, // Band 9  ( 16kHz) lower bound / Band 8 upper bound.
-17900.0f, // Band 10 ( 20kHz) lower bound / Band 9 upper bound.
-22000.0f  // Band 10 ( 20kHz) upper bound.
+63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f,
+4000.0f, 8000.0f, 12500.0f, 16000.0f, 20000.0f
 };
 
 // IEC 61672 A-weighting amplitude gain (approximately 1.0 at 1 kHz).
@@ -127,59 +95,17 @@ const uint8_t mantissa = (uint8_t)((bits.u >> 15) & 0xffu);
 return power_to_level_lut[exponent - DB_LUT_MIN_EXP][mantissa];
 }
 
-// Compute band assignments, A-weighting, and averaging coefficients for one sample rate.
+// Precompute the nearest FFT bin and nominal-center A-weighted coefficient per display point.
 static void build_rate_tables(uint8_t rate, float normalization)
 {
 const float bin_hz = (float)supported_rates[rate] / (float)FFT_LEN;
-uint16_t counts[SPECTRUM_BAND_COUNT] = {0};
-
-first_bin[rate] = FFT_BINS;
-last_bin[rate] = FFT_BINS;
-
-// 1) Assign bins to bands.
-for (uint16_t bin = 0; bin < FFT_BINS; ++bin) {
-    bin_band[rate][bin] = BAND_NONE;
-    bin_gain[rate][bin] = 0.0f;
-    if (bin == 0) continue;
-
-    const float frequency = (float)bin * bin_hz;
-    if (frequency < band_edges[0]) continue;
-    if (frequency >= band_edges[SPECTRUM_BAND_COUNT]) {
-        if (last_bin[rate] == FFT_BINS) last_bin[rate] = bin;
-        break;
-    }
-    if (first_bin[rate] == FFT_BINS) first_bin[rate] = bin;
-
-    uint8_t band = 0;
-    while (band + 1 < SPECTRUM_BAND_COUNT && frequency >= band_edges[band + 1]) ++band;
-    bin_band[rate][bin] = band;
-    counts[band]++;
-}
-
-// 2) Per-bin coefficient = normalization^2 x A-weighting^2 (x 1 / bin count when averaging).
-for (uint16_t bin = first_bin[rate]; bin < last_bin[rate]; ++bin) {
-    const float a = a_weight_gain((float)bin * bin_hz);
-    float gain = normalization * normalization * a * a;
-#if SPECTRUM_BAND_AVERAGE
-gain /= (float)counts[bin_band[rate][bin]];
-#endif
-bin_gain[rate][bin] = gain;
-}
-
-// 3) For a band with no bins, use the bin closest to its center.
 for (uint8_t band = 0; band < SPECTRUM_BAND_COUNT; ++band) {
-    fb_bin[rate][band] = 0;
-    fb_gain[rate][band] = 0.0f;
-    if (counts[band] != 0) continue;
-
-    const float center = sqrtf(band_edges[band] * band_edges[band + 1]);
-    uint16_t bin = (uint16_t)(center / bin_hz + 0.5f);
+    uint16_t bin = (uint16_t)(center_frequencies[band] / bin_hz + 0.5f);
     if (bin < 1) bin = 1;
     if (bin >= FFT_BINS) bin = FFT_BINS - 1;
-    /* Clamp the fallback bin to the valid FFT range. */
-    const float a = a_weight_gain(center);
-    fb_bin[rate][band] = bin;
-    fb_gain[rate][band] = normalization * normalization * a * a;
+    const float a = a_weight_gain(center_frequencies[band]);
+    center_bin[rate][band] = bin;
+    center_gain[rate][band] = normalization * normalization * a * a;
 }
 }
 
@@ -238,20 +164,12 @@ if (low_goertzel_enabled) {
         low_window_sum += low_goertzel_window[i * low_goertzel_window_stride];
     const float normalization = 2.0f / low_window_sum;
     const float normalization_power = normalization * normalization;
-    const float bin_hz = (float)sample_rate / (float)low_goertzel_window_len;
-    low_goertzel_bin_count = 0;
-    for (uint16_t bin = 1; bin < low_goertzel_window_len / 2; ++bin) {
-        const float frequency = (float)bin * bin_hz;
-        if (frequency >= band_edges[LOW_BAND_COUNT]) break;
-        if (frequency < band_edges[0]) continue;
-        const uint8_t index = low_goertzel_bin_count++;
-        uint8_t band = 0;
-        while (band + 1 < LOW_BAND_COUNT && frequency >= band_edges[band + 1]) ++band;
+    for (uint8_t band = 0; band < LOW_BAND_COUNT; ++band) {
+        const float frequency = center_frequencies[band];
         const float omega = 6.28318530718f * frequency / (float)sample_rate;
         const float a = a_weight_gain(frequency);
-        low_goertzel_coeff[index] = 2.0f * cosf(omega);
-        low_goertzel_gain[index] = normalization_power * a * a;
-        low_goertzel_band[index] = band;
+        low_goertzel_coeff[band] = 2.0f * cosf(omega);
+        low_goertzel_gain[band] = normalization_power * a * a;
     }
 }
 return;
@@ -287,23 +205,23 @@ if (!low_goertzel_enabled) return;
 const float window = low_goertzel_window[low_goertzel_pos * low_goertzel_window_stride];
 const float input[2] = {left * (1.0f / 2147483648.0f) * window, right * (1.0f / 2147483648.0f) * window};
 for (uint8_t channel = 0; channel < 2; ++channel) {
-    for (uint8_t bin = 0; bin < low_goertzel_bin_count; ++bin) {
-        const float q0 = input[channel] + low_goertzel_coeff[bin] * low_goertzel_q1[channel][bin] - low_goertzel_q2[channel][bin];
-        low_goertzel_q2[channel][bin] = low_goertzel_q1[channel][bin];
-        low_goertzel_q1[channel][bin] = q0;
+    for (uint8_t band = 0; band < LOW_BAND_COUNT; ++band) {
+        const float q0 = input[channel] + low_goertzel_coeff[band] * low_goertzel_q1[channel][band] - low_goertzel_q2[channel][band];
+        low_goertzel_q2[channel][band] = low_goertzel_q1[channel][band];
+        low_goertzel_q1[channel][band] = q0;
     }
 }
 if (++low_goertzel_pos < low_goertzel_window_len) return;
 
 for (uint8_t channel = 0; channel < 2; ++channel) {
     float band_power[LOW_BAND_COUNT] = {0.0f};
-    for (uint8_t bin = 0; bin < low_goertzel_bin_count; ++bin) {
-        const float q1 = low_goertzel_q1[channel][bin];
-        const float q2 = low_goertzel_q2[channel][bin];
-        const float magnitude_sq = q1 * q1 + q2 * q2 - low_goertzel_coeff[bin] * q1 * q2;
-        band_power[low_goertzel_band[bin]] += magnitude_sq * low_goertzel_gain[bin];
-        low_goertzel_q1[channel][bin] = 0.0f;
-        low_goertzel_q2[channel][bin] = 0.0f;
+    for (uint8_t band = 0; band < LOW_BAND_COUNT; ++band) {
+        const float q1 = low_goertzel_q1[channel][band];
+        const float q2 = low_goertzel_q2[channel][band];
+        const float magnitude_sq = q1 * q1 + q2 * q2 - low_goertzel_coeff[band] * q1 * q2;
+        band_power[band] = magnitude_sq * low_goertzel_gain[band];
+        low_goertzel_q1[channel][band] = 0.0f;
+        low_goertzel_q2[channel][band] = 0.0f;
     }
     for (uint8_t band = 0; band < LOW_BAND_COUNT; ++band) {
         low_goertzel_levels[channel][band] = power_to_level(band_power[band]);
@@ -366,18 +284,11 @@ static void calculate_channel(const float *samples, uint8_t rate, uint8_t bands[
 for (uint32_t i = 0; i < FFT_LEN; ++i) fft_input[i] = samples[i] * window[i];
 arm_rfft_fast_f32(&fft, fft_input, fft_output, 0);
 
-const float *gain = bin_gain[rate];
-const uint8_t *band_of = bin_band[rate];
 float power[SPECTRUM_BAND_COUNT] = {0};
 
-// Add |X|^2 x precomputed coefficients (A-weighting, normalization, average/sum) to the assigned band.
-for (uint16_t bin = first_bin[rate]; bin < last_bin[rate]; ++bin)
-    power[band_of[bin]] += bin_magnitude_sq(bin) * gain[bin];
-
+// Measure one nearest FFT bin per nominal center frequency using its precomputed A-weighting.
 for (uint8_t band = 0; band < SPECTRUM_BAND_COUNT; ++band) {
-    const uint16_t fb = fb_bin[rate][band];
-    if (fb != 0)
-        power[band] = bin_magnitude_sq(fb) * fb_gain[rate][band];
+    power[band] = bin_magnitude_sq(center_bin[rate][band]) * center_gain[rate][band];
     bands[band] = power_to_level(power[band]);
 }
 }

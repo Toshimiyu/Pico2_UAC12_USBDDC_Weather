@@ -27,6 +27,10 @@
 #include "common_types.h"
 #include "common.h"
 #include "mute_ramp.h"
+#include "feedback_anti_windup.h"
+#include "feedback_level_seed.h"
+#include "feedback_offset_estimator.h"
+#include "feedback_rate_gains.h"
 #if LOOP_MEASUREMENT
 #include "loop_measurement.h"
 #endif
@@ -56,18 +60,19 @@ volatile bool audio_data_seen = false;
 #define LEVEL_UNDERFLOW_RECOVER (FB_TARGET_LEVEL / 2)					   // UNDERFLOW_FATAL -> BUFFERING
 
 // PI controller (units: Hz of requested sample rate per input sample of level error)
-#define FB_KP (0.50f)			   // proportional [Hz / sample]
-#define FB_KI (0.0625f)			   // integral     [Hz / (sample * s)]  -> zeta ~= 1, wn ~= 0.25 rad/s
 #define FB_HF_GAIN (0.01f)         // H-F difference correction gain.
 #define FB_LEVEL_TAU_S (0.064f)	   // level low-pass time constant (removes block-size sawtooth)
 #define FB_LIMIT_PPM (3000.0f)	   // hard limit of the correction : +-0.3 % of fs (never exceeds FB_ADJ_LIMIT Hz)
 #define FB_UPDATE_PERIOD_US (1000) // one update per USB frame
 #define HOST_RATE_UPDATE_US (250000u)
 #define HF_DIFF_SETTLE_TIME_US (1000000u)
-#define FB_BASE_LIMIT_PPM  (50.0f)
+#define FB_BASE_LIMIT_PPM  (100.0f)
 #define FB_BOOST_START_ERR (128.0f)
 #define FB_BOOST_FULL_ERR  (512.0f)
-#define FB_BOOST_MAX_PPM   (100.0f)
+#define FB_BOOST_MAX_PPM   (1000.0f)
+#define FB_TRANSIENT_DURATION_US (1000000u)
+#define FB_TRANSIENT_GAIN_START (0.25f)
+#define FB_TRANSIENT_GAIN_SPAN (0.75f)
 #define EVT_LOG_N 64
 #define AUDIO_HISTORY_N 64
 #define AUDIO_HISTORY_PRETRIGGER_N 48
@@ -123,6 +128,9 @@ static uint32_t anomaly_log_last_us[14];
 static volatile uint32_t rx_packet_last_us;
 static volatile uint32_t rx_packet_gap_pending_us;
 static volatile bool rx_packet_gap_pending;
+static feedback_offset_t feedback_offset;
+static uint32_t offset_usb_reset_pending;
+static uint32_t offset_usb_suspend_pending;
 
 typedef struct
 {
@@ -287,9 +295,16 @@ void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr)
 		eventid == DCD_EVENT_BUS_RESET_END ||
 		eventid == DCD_EVENT_UNPLUGGED)
 	{
+		__atomic_store_n(&offset_usb_reset_pending, 1u, __ATOMIC_RELEASE);
 		usb_audio_log_anomaly(4, (uint8_t)eventid, "EVENT_ID", eventid);
 		usb_audio_record_event('B', (uint8_t)eventid, rhport, 0, true, true);
 	}
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+	(void)remote_wakeup_en;
+	__atomic_store_n(&offset_usb_suspend_pending, 1u, __ATOMIC_RELEASE);
 }
 
 typedef struct
@@ -299,6 +314,8 @@ typedef struct
 	uint32_t last_us;
 	uint32_t last_fb;
 	bool force_send;
+	bool level_seed_pending;
+	uint32_t level_seed_generation;
 	uint32_t transient_counter_us; // 【追加】切り替え直後の過渡期タイマー (us)
 } fb_ctrl_t;
 static fb_ctrl_t fb;
@@ -429,6 +446,18 @@ static void level_stats_reset(void);
 static void set_state(usb_audio_state_t s)
 {
     const usb_audio_state_t previous_state = stats.state;
+    if (previous_state == USB_AUDIO_STREAMING && s != USB_AUDIO_STREAMING)
+        feedback_offset_stop(&feedback_offset, time_us_64());
+    if (previous_state != USB_AUDIO_STREAMING && s == USB_AUDIO_STREAMING)
+    {
+        const uint64_t now = time_us_64();
+        const bool valid = feedback_offset_start(&feedback_offset, now);
+        fb.integ_hz = valid
+            ? feedback_offset.saved_ppm * (float)audio_state.freq * 1e-6f
+            : 0.0f;
+        fb.level_seed_generation = dma_tx_feedback_seed_arm();
+        fb.level_seed_pending = true;
+    }
     stats.state = s;
 
     if (previous_state != s && s == USB_AUDIO_STREAMING)
@@ -485,7 +514,9 @@ static void fb_reset(void)
 	fb.integ_hz = 0.0f;
 	fb.last_us = time_us_32();
 	fb.force_send = true;
-	fb.transient_counter_us = 1000000u; // 【追加】切替後 1.0秒間は過渡期としてゲインを絞る
+	fb.level_seed_pending = false;
+	fb.level_seed_generation = 0;
+	fb.transient_counter_us = FB_TRANSIENT_DURATION_US;
 }
 
 static void service_rx(void);
@@ -1229,28 +1260,31 @@ fb.last_us = now;
 float dt = (float)dt_us * 1e-6f;
 if (dt > 0.02f)
     dt = 0.02f;
-// 【ここから追加】過渡期カウンタの減衰処理とゲインのスケール
-    float transient_scale = 1.0f;
-    if (fb.transient_counter_us > 0)
-    {
-        if (fb.transient_counter_us > dt_us)
-            fb.transient_counter_us -= dt_us;
-        else
-            fb.transient_counter_us = 0;
-
-        // 切替直後はゲインを 0.25倍からスタートし、1秒かけて 1.0倍 に滑らかに戻す
-        float progress = 1.0f - ((float)fb.transient_counter_us / 1000000.0f);
-        transient_scale = 0.25f + 0.75f * progress;
-    }
-
-    float effective_ki = FB_KI * transient_scale;
-    float effective_kp = FB_KP * transient_scale;
 const uint32_t fs = audio_state.freq;
+float transient_scale = 1.0f;
+if (fb.transient_counter_us > 0)
+{
+    if (fb.transient_counter_us > dt_us)
+        fb.transient_counter_us -= dt_us;
+    else
+        fb.transient_counter_us = 0;
+
+    const float progress = 1.0f -
+        ((float)fb.transient_counter_us / (float)FB_TRANSIENT_DURATION_US);
+    transient_scale = FB_TRANSIENT_GAIN_START + FB_TRANSIENT_GAIN_SPAN * progress;
+}
+
+const float base_kp = feedback_rate_kp(fs);
+const float effective_kp = base_kp * transient_scale;
+const float effective_ki = feedback_rate_ki(base_kp) * transient_scale;
+const bool dma_primed = fb.level_seed_pending && st == USB_AUDIO_STREAMING &&
+    dma_tx_feedback_seed_ready(fb.level_seed_generation);
 const float level = (float)audio_ring_total_frames();
 
 // Low-pass the level so that block-wise Core0 / DMA access does not leak into the feedback
 const float alpha = dt / (FB_LEVEL_TAU_S + dt);
-fb.level_f += (level - fb.level_f) * alpha;
+fb.level_f = feedback_level_seed_update(fb.level_f, level, alpha,
+    &fb.level_seed_pending, dma_primed);
 
 float adj_hz = 0.0f;
 #if FIXED_FEEDBACK_TEST
@@ -1262,9 +1296,8 @@ adj_hz = FIXED_FEEDBACK_OFFSET_HZ;
 if (st == USB_AUDIO_BUFFERING)
 {
     fb.integ_hz = 0.0f;
-	// BUFFERING中はバッファを早く溜めるため、強制的に定常レートより +0.025% 高い要求を送る
-    // 例: 192000Hz なら +0.00025f (+0.025%)250 ppm
-    adj_hz = (float)fs * 0.00030f;
+	// Request a higher rate while buffering so the ring reaches its target sooner.
+    adj_hz = (float)fs * 0.00050f;
 }
 else
 {
@@ -1306,10 +1339,8 @@ if (host_rate > 0.0f && fb_rate > 0.0f)
 }
 
 float p =
-    effective_kp * err +     // 【変更】FB_KP から effective_kp に変更
+    effective_kp * err +
     FB_HF_GAIN * hf_error;
-
-float integ_next = fb.integ_hz + effective_ki * err * dt; // 【変更】FB_KI から effective_ki に変更
 
 float integ_lim =
     (float)fs * FB_BASE_LIMIT_PPM * 1e-6f;
@@ -1317,13 +1348,11 @@ float integ_lim =
 if (integ_lim > (float)FB_ADJ_LIMIT)
     integ_lim = (float)FB_ADJ_LIMIT;
 
-if (integ_next > integ_lim)
-    integ_next = integ_lim;
-
-if (integ_next < -integ_lim)
-    integ_next = -integ_lim;
+const float integ_next = feedback_conditional_integral(fb.integ_hz,
+    effective_ki * err * dt, p, lim, integ_lim);
 
 adj_hz = p + integ_next;
+const bool offset_output_saturated = adj_hz >= lim || adj_hz <= -lim;
 
 if (adj_hz > lim)
 {
@@ -1335,6 +1364,14 @@ else if (adj_hz < -lim)
 }
 
 fb.integ_hz = integ_next;
+
+if (st == USB_AUDIO_STREAMING && !tud_suspended())
+{
+    const uint64_t offset_now = time_us_64();
+    feedback_offset_result_t result;
+    (void)feedback_offset_sample(&feedback_offset, offset_now, fs, fb.level_f, adj_hz,
+        offset_output_saturated, dynamic_limit_ppm > FB_BASE_LIMIT_PPM, &result);
+}
 
 }
 
@@ -1467,6 +1504,13 @@ void usb_audio_task(void)
     loop0_prev_us = diagnostics_enabled ? loop_now_us : 0;
 
     tud_task();
+    if (__atomic_exchange_n(&offset_usb_reset_pending, 0u, __ATOMIC_ACQ_REL))
+    {
+        feedback_offset_invalidate(&feedback_offset, time_us_64());
+        fb.integ_hz = 0.0f;
+    }
+    if (__atomic_exchange_n(&offset_usb_suspend_pending, 0u, __ATOMIC_ACQ_REL))
+        feedback_offset_clear_window(&feedback_offset, time_us_64());
     service_rx_packet_gap();
 
 #if USB_BRINGUP_LEVEL == 1
