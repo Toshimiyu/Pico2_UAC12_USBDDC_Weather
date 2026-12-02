@@ -44,6 +44,7 @@ Display features such as the 11-point FFT analyzer, real-time level meters, and 
 - Changes the FFT display to 11 points selected from ISO 266:1997 nominal frequencies and precomputes A-weighting corrections at each nominal center frequency.
 - Applies sample-rate-scaled gains and anti-windup to PI control, and reseeds the buffer-level filter after the DMA queue is primed.
 - Carries the estimated clock offset between streams and handles the estimator state on USB reset or suspend.
+- Raises the maximum current declared in the UAC1/UAC2 USB configuration descriptors from 100 mA to 150 mA.
 
 ### v1.1 — Dual CDC
 
