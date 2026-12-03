@@ -873,3 +873,7 @@ Copyright (c) 2026 Toshimiyu
 - Raspberry Pi Pico SDK v2.3.1
 - RP2350 Documentation
 - PCM5100A Datasheet
+
+## USB VID / PID
+
+USB識別子は VID: `0x2E8A` / PID: `0xFEDE` です。本プロジェクト向けの正式なPID割り当て（登録）は確認されておらず、暫定的に使用しています。配布前に[Raspberry PiのPID割り当て](https://github.com/raspberrypi/usb-pid)を確認し、必要な割り当てを取得してください。
